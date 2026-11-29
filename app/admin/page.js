@@ -285,6 +285,11 @@ export default function AdminHome() {
   const [weekModalStart, setWeekModalStart] = useState('08:00');
   const [weekModalEnd, setWeekModalEnd] = useState('10:00');
   const [weekModalClase, setWeekModalClase] = useState('');
+  const [weekSeriesDays, setWeekSeriesDays] = useState([]);
+  const [weekSeriesFrom, setWeekSeriesFrom] = useState('');
+  const [weekSeriesTo, setWeekSeriesTo] = useState('');
+  const [weekSeriesUserId, setWeekSeriesUserId] = useState(null);
+  const [weekSeriesLoading, setWeekSeriesLoading] = useState(false);
   const [weekModalSubmitting, setWeekModalSubmitting] = useState(false);
   const [weekModalError, setWeekModalError] = useState(null);
 
@@ -1124,7 +1129,7 @@ export default function AdminHome() {
           .from('recurring_templates')
           .insert({
             room_id: manualRoomId,
-            materia: manualClase.trim() || null,
+            materia: manualClase.trim() || 'Sin nombre de clase',
             docente: manualName.trim() || null,
             user_id: userId,
             days_of_week: manualRecurDays,
@@ -1289,6 +1294,32 @@ export default function AdminHome() {
     setWeekModalOpen(true);
   }
 
+  async function loadSeriesDetails(templateId) {
+    setWeekSeriesLoading(true);
+    const { data, error } = await supabase
+      .from('recurring_templates')
+      .select('days_of_week, date_from, date_to, user_id')
+      .eq('id', templateId)
+      .maybeSingle();
+    if (error || !data) {
+      setWeekModalError('No se pudieron cargar los datos de la serie. Cierra y vuelve a abrir.');
+    } else {
+      setWeekSeriesDays(data.days_of_week || []);
+      setWeekSeriesFrom(data.date_from || '');
+      setWeekSeriesTo(data.date_to || '');
+      setWeekSeriesUserId(data.user_id || null);
+    }
+    setWeekSeriesLoading(false);
+  }
+
+  function chooseWeekScope(scope) {
+    setWeekModalEditScope(scope);
+    setWeekModalError(null);
+    if (scope === 'series' && weekModalRecurringTemplateId) {
+      loadSeriesDetails(weekModalRecurringTemplateId);
+    }
+  }
+
   function closeWeekModal() {
     if (weekModalSubmitting) return;
     setWeekModalOpen(false);
@@ -1313,13 +1344,28 @@ export default function AdminHome() {
         const editingSeries = weekModalRecurringTemplateId && weekModalEditScope === 'series';
 
         if (editingSeries) {
+          if (weekSeriesDays.length === 0) {
+            setWeekModalError('Elige al menos un día de la semana para la serie.');
+            setWeekModalSubmitting(false);
+            return;
+          }
+          if (!weekSeriesFrom || !weekSeriesTo || weekSeriesTo < weekSeriesFrom) {
+            setWeekModalError('La fecha de fin de la serie debe ser igual o posterior a la de inicio.');
+            setWeekModalSubmitting(false);
+            return;
+          }
+          const claseValue = weekModalClase.trim() || 'Sin nombre de clase';
+
           const { error: templateError } = await supabase
             .from('recurring_templates')
             .update({
               room_id: weekModalRoomId,
               start_time: weekModalStart,
               end_time: weekModalEnd,
-              materia: weekModalClase.trim() || null,
+              materia: claseValue,
+              days_of_week: weekSeriesDays,
+              date_from: weekSeriesFrom,
+              date_to: weekSeriesTo,
             })
             .eq('id', weekModalRecurringTemplateId);
 
@@ -1329,27 +1375,69 @@ export default function AdminHome() {
             return;
           }
 
-          const { error: bulkError } = await supabase
+          const wanted = new Set(computeOccurrences(weekSeriesFrom, weekSeriesTo, weekSeriesDays));
+          const today = todayStr();
+
+          const { data: existing, error: existingError } = await supabase
             .from('reservations')
-            .update({
-              room_id: weekModalRoomId,
-              start_time: weekModalStart,
-              end_time: weekModalEnd,
-              clase: weekModalClase.trim() || null,
-            })
+            .select('id, date, user_id')
             .eq('recurring_template_id', weekModalRecurringTemplateId)
             .neq('status', 'cancelada')
             .neq('status', 'rechazada');
 
-          if (bulkError) {
-            if (bulkError.code === '23P01') {
-              setWeekModalError(
-                'No se pudo mover toda la serie porque al menos una fecha choca con otra reserva existente en ese nuevo horario/espacio. Revisa esa fecha manualmente o edita solo esa reserva puntual.'
-              );
-            } else {
-              setWeekModalError(`No se pudo actualizar la serie: ${bulkError.message}`);
-            }
+          if (existingError) {
+            setWeekModalError(`No se pudo leer la serie: ${existingError.message}`);
             setWeekModalSubmitting(false);
+            return;
+          }
+
+          const ownerId = weekSeriesUserId || (existing && existing[0] ? existing[0].user_id : null);
+          const existingByDate = new Map((existing || []).map((r) => [r.date, r]));
+          const failed = [];
+          let moved = 0;
+          let removed = 0;
+          let added = 0;
+
+          // Las fechas pasadas no se tocan (historial de asistencia).
+          for (const r of existing || []) {
+            if (r.date < today) continue;
+            if (!wanted.has(r.date)) {
+              const { error } = await supabase.from('reservations').update({ status: 'cancelada' }).eq('id', r.id);
+              if (error) failed.push(r.date); else removed += 1;
+            } else {
+              const { error } = await supabase
+                .from('reservations')
+                .update({ room_id: weekModalRoomId, start_time: weekModalStart, end_time: weekModalEnd, clase: claseValue })
+                .eq('id', r.id);
+              if (error) failed.push(r.date); else moved += 1;
+            }
+          }
+
+          if (ownerId) {
+            for (const d of wanted) {
+              if (d < today || existingByDate.has(d)) continue;
+              const { error } = await supabase.from('reservations').insert({
+                room_id: weekModalRoomId,
+                user_id: ownerId,
+                date: d,
+                start_time: weekModalStart,
+                end_time: weekModalEnd,
+                status: 'confirmada',
+                requires_approval: false,
+                forced: true,
+                recurring_template_id: weekModalRecurringTemplateId,
+                clase: claseValue,
+              });
+              if (error) failed.push(d); else added += 1;
+            }
+          }
+
+          if (failed.length > 0) {
+            setWeekModalError(
+              `Serie actualizada (${moved} movidas, ${added} nuevas, ${removed} quitadas), pero estas fechas chocan con otra reserva y no se pudieron cambiar: ${failed.sort().join(', ')}. Edítalas una por una.`
+            );
+            setWeekModalSubmitting(false);
+            await loadWeekReservations();
             return;
           }
         } else {
@@ -4146,7 +4234,7 @@ export default function AdminHome() {
                       <div style={{ display: 'flex', gap: 8 }}>
                         <button
                           type="button"
-                          onClick={() => setWeekModalEditScope('single')}
+                          onClick={() => chooseWeekScope('single')}
                           style={{
                             flex: 1, padding: '8px 10px', fontSize: 12, fontWeight: 600, borderRadius: 6, cursor: 'pointer',
                             border: weekModalEditScope === 'single' ? '1px solid #0B6E4F' : '1px solid #DBDCCF',
@@ -4158,7 +4246,7 @@ export default function AdminHome() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setWeekModalEditScope('series')}
+                          onClick={() => chooseWeekScope('series')}
                           style={{
                             flex: 1, padding: '8px 10px', fontSize: 12, fontWeight: 600, borderRadius: 6, cursor: 'pointer',
                             border: weekModalEditScope === 'series' ? '1px solid #0B6E4F' : '1px solid #DBDCCF',
@@ -4171,8 +4259,50 @@ export default function AdminHome() {
                       </div>
                       {weekModalEditScope === 'series' && (
                         <p style={{ fontSize: 11, color: '#5B6B60', margin: '6px 0 0' }}>
-                          El espacio, horario y clase se van a actualizar en TODAS las fechas activas de esta clase recurrente. Los días de la semana y el rango de fechas no cambian.
+                          Espacio, horario, clase, días y rango de fechas se actualizan en TODAS las fechas futuras de esta clase. Las fechas pasadas no se modifican.
                         </p>
+                      )}
+                      {weekModalEditScope === 'series' && (
+                        <div style={{ marginTop: 10, padding: 10, border: '1px solid #DBDCCF', borderRadius: 6 }}>
+                          {weekSeriesLoading ? (
+                            <span style={{ fontSize: 12, color: '#5B6B60' }}>Cargando datos de la serie…</span>
+                          ) : (
+                            <>
+                              <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Días de la semana</label>
+                              <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+                                {RECUR_DAY_OPTIONS.map((d) => {
+                                  const on = weekSeriesDays.includes(d.code);
+                                  return (
+                                    <button
+                                      key={d.code}
+                                      type="button"
+                                      onClick={() => setWeekSeriesDays((cur) => (cur.includes(d.code) ? cur.filter((x) => x !== d.code) : [...cur, d.code]))}
+                                      style={{
+                                        width: 34, height: 34, borderRadius: '50%', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                                        border: on ? '1px solid #0B6E4F' : '1px solid #DBDCCF',
+                                        background: on ? '#0B6E4F' : '#fff', color: on ? '#fff' : '#1E2A22',
+                                      }}
+                                    >
+                                      {d.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                                <div>
+                                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Desde</label>
+                                  <input type="date" value={weekSeriesFrom} onChange={(e) => setWeekSeriesFrom(e.target.value)}
+                                    style={{ width: '100%', padding: 9, fontSize: 13, borderRadius: 6, border: '1px solid #DBDCCF', boxSizing: 'border-box' }} />
+                                </div>
+                                <div>
+                                  <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Hasta</label>
+                                  <input type="date" value={weekSeriesTo} onChange={(e) => setWeekSeriesTo(e.target.value)}
+                                    style={{ width: '100%', padding: 9, fontSize: 13, borderRadius: 6, border: '1px solid #DBDCCF', boxSizing: 'border-box' }} />
+                                </div>
+                              </div>
+                            </>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}
