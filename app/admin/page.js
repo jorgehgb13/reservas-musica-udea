@@ -2434,6 +2434,15 @@ export default function AdminHome() {
           Usuarios
         </button>
         <a
+          href="/admin/historial"
+          style={{
+            padding: '10px 4px', fontSize: 14, fontWeight: 600, background: 'transparent', cursor: 'pointer',
+            border: 'none', borderBottom: '2px solid transparent', color: '#5B6B60', textDecoration: 'none', marginRight: 20,
+          }}
+        >
+          Historial
+        </a>
+        <a
           href="/admin/carga-masiva"
           style={{
             padding: '10px 4px', fontSize: 14, fontWeight: 600, background: 'transparent', cursor: 'pointer',
